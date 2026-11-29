@@ -51,7 +51,7 @@ jobs:
       - name: 압축
         run: |
           mkdir -p dist/pkg
-          cp "target/release/${{ matrix.exe }}" LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES dist/pkg/
+          cp "target/release/${{ matrix.exe }}" LICENSE-MIT LICENSE-APACHE dist/pkg/
           if [ "${{ matrix.ext }}" = zip ]; then
             pwsh -NoProfile -Command "Compress-Archive -Path dist/pkg/* -DestinationPath dist/$ARCHIVE"
           else
@@ -59,9 +59,8 @@ jobs:
           fi
           (cd dist && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256" && cp "$ARCHIVE.sha256" SHA256SUMS)
 
-      # 방금 만든 압축을 로컬 서버로 내려주고, 모델은 실제 HuggingFace에서 받는다.
-      # 테스트용 모델 폴더도 이 설치 결과를 쓴다(모델 주소와 해시를 CI에 따로 두지 않기 위해).
-      - name: 실제 설치 스크립트로 설치(바이너리는 로컬, 모델은 HuggingFace)
+      # 방금 만든 압축을 로컬 서버로 내려주고 실제 설치 스크립트로 설치해 본다.
+      - name: 실제 설치 스크립트로 설치
         run: |
           PY=$(command -v python3 || command -v python)
           "$PY" -m http.server 8000 --directory dist > /dev/null 2>&1 &
@@ -75,7 +74,7 @@ jobs:
           "$RUNNER_TEMP/data/bin/${{ matrix.exe }}" --version
 
       - name: 테스트
-        run: PDF2MD_MODEL_DIR="$RUNNER_TEMP/data/bin/models" cargo test --release --locked
+        run: cargo test --release --locked
 
       - uses: actions/upload-artifact@v4
         with:

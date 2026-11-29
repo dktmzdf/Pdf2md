@@ -1,10 +1,11 @@
-use pdf2md::{Error, LOW_CONFIDENCE, convert, parse_range, report};
+use pdf2md::{Error, convert, image_dir, parse_range};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: pdf2md <input.pdf> [--pages N|A-B] [--models DIR] | --version";
+const USAGE: &str = "usage: pdf2md <input.pdf> [--pages N|A-B] | --version";
 
 /// 오류 종류를 종료 코드로 바꾼다. README와 SKILL.md의 종료 코드 표와 같아야 한다.
+/// 4, 5는 OCR을 쓰던 0.2.0까지의 번호라 비워 둔다(replace-ocr-with-image-links design D1).
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -13,8 +14,6 @@ fn main() -> ExitCode {
             ExitCode::from(match e {
                 Error::Usage(_) => 2,
                 Error::Unreadable(_) => 3,
-                Error::MissingModels { .. } => 4,
-                Error::Ocr(_) => 5,
                 Error::Write(_) => 6,
             })
         }
@@ -24,22 +23,19 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Error> {
     // String이 아니라 OsString으로 받는다. 파일 이름이 UTF-8이 아닐 수 있다(Linux는 아무 바이트나 허용).
     let mut args = std::env::args_os().skip(1);
-    let (mut input, mut range, mut models) = (None, None, None);
+    let (mut input, mut range) = (None, None);
     while let Some(a) = args.next() {
         let shown = a.to_string_lossy().into_owned();
-        let mut value = || {
-            args.next()
-                .ok_or_else(|| Error::Usage(format!("{shown} needs a value\n{USAGE}")))
-        };
         match a.to_str() {
             Some("--pages") => {
-                let v = value()?;
+                let v = args
+                    .next()
+                    .ok_or_else(|| Error::Usage(format!("{shown} needs a value\n{USAGE}")))?;
                 let v = v
                     .to_str()
                     .ok_or_else(|| Error::Usage(format!("invalid page range {v:?}")))?;
                 range = Some(parse_range(v)?);
             }
-            Some("--models") => models = Some(PathBuf::from(value()?)),
             Some("-h" | "--help") => {
                 println!("{USAGE}");
                 return Ok(());
@@ -58,25 +54,25 @@ fn run() -> Result<(), Error> {
         }
     }
     let input = input.ok_or_else(|| Error::Usage(USAGE.to_string()))?;
-    let models = models
-        .or_else(|| std::env::var_os("PDF2MD_MODEL_DIR").map(PathBuf::from))
-        .unwrap_or_else(default_model_dir);
 
     let out = input.with_extension("md");
-    let conv = convert(&input, range, &models)?;
-    // 변환이 성공한 뒤에만 쓴다. 변환 중 실패하면 출력 파일이 생기지 않는다.
-    std::fs::write(&out, &conv.markdown)
-        .map_err(|e| Error::Write(format!("cannot write {}: {e}", out.display())))?;
+    let conv = convert(&input, range)?;
+    // 변환이 성공한 뒤에만 쓴다. 이미지를 먼저 쓰고 `.md`를 마지막에 쓴다(design D6).
+    let cannot = |p: &std::path::Path, e: std::io::Error| {
+        Error::Write(format!("cannot write {}: {e}", p.display()))
+    };
+    let dir = image_dir(&input);
+    if !conv.images.is_empty() {
+        std::fs::create_dir_all(&dir).map_err(|e| cannot(&dir, e))?;
+        for (name, bytes) in &conv.images {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).map_err(|e| cannot(&path, e))?;
+        }
+    }
+    std::fs::write(&out, &conv.markdown).map_err(|e| cannot(&out, e))?;
     println!("wrote {}", out.display());
-    print!("{}", report(&conv.ocr_pages, LOW_CONFIDENCE));
+    if !conv.images.is_empty() {
+        println!("saved {} images to {}", conv.images.len(), dir.display());
+    }
     Ok(())
-}
-
-/// 실행 파일 옆의 `models/`. skill 폴더에 바이너리와 모델을 같이 넣어 배포하기 위해서다.
-/// 심볼릭 링크로 실행하면 `current_exe()`가 원본 경로로 풀리니, skill에는 복사본을 둬야 한다.
-fn default_model_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("models")))
-        .unwrap_or_else(|| PathBuf::from("models"))
 }

@@ -1,6 +1,5 @@
 //! 설치 스크립트 테스트. Linux는 `install.sh`, Windows는 `install.ps1`을 시험한다.
-//! Release와 HuggingFace를 로컬 HTTP 서버로 흉내 내고, 실제로 빌드한 바이너리와
-//! `PDF2MD_MODEL_DIR`의 실제 모델 파일을 내려준다.
+//! Release를 로컬 HTTP 서버로 흉내 내고, 실제로 빌드한 바이너리를 내려준다.
 #![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::io::{BufRead, BufReader, Write};
@@ -21,8 +20,6 @@ const EXE: &str = if cfg!(windows) {
     "pdf2md"
 };
 const ARCHIVE_EXT: &str = if cfg!(windows) { "zip" } else { "tar.gz" };
-const DET_COMMIT: &str = "e7bd63d9c674c96bd4fdab435af0efb383919c18";
-const REC_COMMIT: &str = "5c6f574b8e2230adf4287b33e736d71b9fabd28e";
 
 /// `root` 아래 파일을 GET으로 내려주는 최소 HTTP 서버. 받은 요청 수를 센다.
 fn serve(root: PathBuf) -> (String, Arc<AtomicUsize>) {
@@ -93,41 +90,14 @@ fn pack_release(rel: &Path) {
     assert!(ok, "packing the fake release failed");
 }
 
-/// 가짜 Release(`release/`)와 가짜 HF(`hf/`)를 만든다.
+/// 가짜 Release(`release/`)를 만든다.
 fn fixture(name: &str) -> PathBuf {
-    let models = PathBuf::from(
-        std::env::var_os("PDF2MD_MODEL_DIR")
-            .expect("install tests need PDF2MD_MODEL_DIR (see README)"),
-    );
     let root = std::env::temp_dir().join(format!("pdf2md-install-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let rel = root.join("release");
     std::fs::create_dir_all(&rel).unwrap();
     std::fs::copy(env!("CARGO_BIN_EXE_pdf2md"), rel.join(EXE)).unwrap();
     pack_release(&rel);
-    let hf = root.join("hf");
-    for (from, to) in [
-        (
-            "det.onnx",
-            format!("deepghs/paddleocr/resolve/{DET_COMMIT}/det/ch_PP-OCRv4_det/model.onnx"),
-        ),
-        (
-            "rec.onnx",
-            format!(
-                "PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/{REC_COMMIT}/inference.onnx"
-            ),
-        ),
-        (
-            "inference.yml",
-            format!(
-                "PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/{REC_COMMIT}/inference.yml"
-            ),
-        ),
-    ] {
-        let dst = hf.join(to);
-        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-        std::fs::copy(models.join(from), dst).unwrap();
-    }
     root
 }
 
@@ -145,24 +115,15 @@ fn install(root: &Path, base: &str, extra: &[(&str, &str)]) -> Output {
         c
     };
     c.arg(&data);
-    c.env("PDF2MD_RELEASE_BASE", format!("{base}/release"))
-        .env("PDF2MD_HF_BASE", format!("{base}/hf"));
+    c.env("PDF2MD_RELEASE_BASE", format!("{base}/release"));
     for (k, v) in extra {
         c.env(k, v);
     }
     c.output().unwrap()
 }
 
-fn installed(root: &Path) -> Vec<bool> {
-    let bin = root.join("data/bin");
-    [
-        EXE,
-        "models/det.onnx",
-        "models/rec.onnx",
-        "models/inference.yml",
-    ]
-    .map(|f| bin.join(f).is_file())
-    .to_vec()
+fn installed(root: &Path) -> bool {
+    root.join("data/bin").join(EXE).is_file()
 }
 
 #[test]
@@ -186,7 +147,7 @@ fn fresh_install_then_up_to_date_without_network() {
     let (base, hits) = serve(root.clone());
     let o = install(&root, &base, &[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    assert_eq!(installed(&root), [true; 4]);
+    assert!(installed(&root));
     let v = Command::new(root.join("data/bin").join(EXE))
         .arg("--version")
         .output()
@@ -222,20 +183,6 @@ fn binary_checksum_mismatch_installs_nothing() {
 }
 
 #[test]
-fn model_checksum_mismatch_keeps_model_out() {
-    let root = fixture("modelsum");
-    let yml = root.join(format!(
-        "hf/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/{REC_COMMIT}/inference.yml"
-    ));
-    std::fs::write(&yml, "tampered").unwrap();
-    let (base, _) = serve(root.clone());
-    let o = install(&root, &base, &[]);
-    assert!(!o.status.success());
-    assert!(String::from_utf8_lossy(&o.stderr).contains("checksum mismatch for inference.yml"));
-    assert!(!root.join("data/bin/models/inference.yml").exists());
-}
-
-#[test]
 fn unsupported_platform_installs_nothing() {
     let root = fixture("unsupported");
     let (base, hits) = serve(root.clone());
@@ -246,6 +193,6 @@ fn unsupported_platform_installs_nothing() {
     );
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("unsupported platform"));
-    assert_eq!(installed(&root), [false; 4]);
+    assert!(!installed(&root));
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }

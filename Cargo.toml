@@ -1,9 +1,9 @@
 [package]
 name = "pdf2md"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
 image = { version = "0.25", default-features = false }
-pdf_oxide = { version = "0.3.78", default-features = false, features = ["ocr-tract", "rendering"] }
+pdf_oxide = { version = "0.3.78", default-features = false, features = ["rendering"] }

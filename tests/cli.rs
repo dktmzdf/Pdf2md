@@ -1,5 +1,4 @@
 //! `pdf2md` 바이너리를 실제로 실행하는 통합 테스트. fixture PDF는 대부분 테스트 중에 pdf_oxide writer로 만든다.
-//! OCR이 필요한 테스트는 모델 파일이 있어야 한다. `PDF2MD_MODEL_DIR`을 지정한다(README 참고).
 
 use pdf_oxide::api::Pdf;
 use pdf_oxide::geometry::Rect;
@@ -29,6 +28,10 @@ enum FixturePage<'a> {
     TwoFigures(f32),
     /// 서식 표시 테스트용: 큰 굵은 제목, 굵은 본문 한 줄, 보통 본문 한 줄.
     HeadingAndBold,
+    /// 본문 한 줄과 20x20pt 아이콘(A4 면적의 약 0.08%, 저장 기준 0.5% 미만).
+    TextAndIcon,
+    /// 본문 한 줄과 JPEG 그림 하나(페이지 면적의 약 7%).
+    TextAndJpeg(&'a [u8]),
 }
 
 fn build(pages: &[FixturePage]) -> Vec<u8> {
@@ -88,6 +91,18 @@ fn build(pages: &[FixturePage]) -> Vec<u8> {
                 .font("Helvetica", 12.0)
                 .text("Costs stayed flat")
                 .done(),
+            FixturePage::TextAndIcon => p
+                .at(72.0, 760.0)
+                .text("see the icon")
+                .image_from_bytes(FIG_A, Rect::new(72.0, 700.0, 20.0, 20.0))
+                .unwrap()
+                .done(),
+            FixturePage::TextAndJpeg(jpg) => p
+                .at(72.0, 760.0)
+                .text("photo below")
+                .image_from_bytes(jpg, Rect::new(72.0, 400.0, 400.0, 100.0))
+                .unwrap()
+                .done(),
         };
     }
     b.build().unwrap()
@@ -107,12 +122,19 @@ fn write_pdf(dir: &Path, pages: &[FixturePage]) -> PathBuf {
     pdf
 }
 
-fn models() -> PathBuf {
-    let d = std::env::var_os("PDF2MD_MODEL_DIR")
-        .map(PathBuf::from)
-        .expect("OCR tests need PDF2MD_MODEL_DIR pointing at det.onnx/rec.onnx/inference.yml (see README)");
-    assert!(d.join("rec.onnx").is_file(), "no models in {}", d.display());
-    d
+/// `<dir>/doc_images` 안의 파일 이름(정렬). 폴더가 없으면 `None`.
+fn image_files(dir: &Path) -> Option<Vec<String>> {
+    let mut v: Vec<String> = std::fs::read_dir(dir.join("doc_images"))
+        .ok()?
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    Some(v)
+}
+
+/// `md`에서 `![image p.N](...)` 링크 줄만 뽑는다.
+fn link_lines(md: &str) -> Vec<&str> {
+    md.lines().filter(|l| l.starts_with("![image p.")).collect()
 }
 
 fn run(args: &[&str]) -> Output {
@@ -177,7 +199,7 @@ fn overwrites_existing_md() {
 }
 
 #[test]
-fn figures_become_placeholders_without_image_files() {
+fn figures_are_saved_and_linked() {
     let d = workdir("figure");
     let pdf = write_pdf(
         &d,
@@ -186,19 +208,73 @@ fn figures_become_placeholders_without_image_files() {
             FixturePage::TextAndFigure("see figure below"),
         ],
     );
-    run_ok(&[s(&pdf), "--models", s(&models())]);
+    let (out, _) = run_ok(&[s(&pdf)]);
     let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
-    assert!(md.contains("[image p.2]"), "{md}");
-    assert!(!md.contains("[image p.1]"), "{md}");
-    let files: Vec<_> = std::fs::read_dir(&d)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
     assert_eq!(
-        files.len(),
-        2,
-        "only doc.pdf and doc.md expected: {files:?}"
+        link_lines(&md),
+        ["![image p.2](doc_images/p2_1.png)"],
+        "{md}"
     );
+    assert!(md.contains("see figure below"), "{md}");
+    let png = std::fs::read(d.join("doc_images/p2_1.png")).unwrap();
+    assert!(png.starts_with(b"\x89PNG"), "not a PNG");
+    assert!(out.contains("saved 1 images to"), "{out}");
+    assert!(!out.contains("OCR"), "{out}");
+}
+
+#[test]
+fn jpeg_figures_keep_their_original_bytes() {
+    let mut jpg = std::io::Cursor::new(Vec::new());
+    image::load_from_memory(KO_SCAN)
+        .unwrap()
+        .to_rgb8()
+        .write_to(&mut jpg, image::ImageFormat::Jpeg)
+        .unwrap();
+    let jpg = jpg.into_inner();
+    let d = workdir("jpeg");
+    let pdf = write_pdf(&d, &[FixturePage::TextAndJpeg(&jpg)]);
+    run_ok(&[s(&pdf)]);
+    assert_eq!(image_files(&d).unwrap(), ["p1_1.jpg"]);
+    assert_eq!(std::fs::read(d.join("doc_images/p1_1.jpg")).unwrap(), jpg);
+}
+
+#[test]
+fn small_images_stay_placeholders() {
+    let d = workdir("icon");
+    let pdf = write_pdf(&d, &[FixturePage::TextAndIcon]);
+    let (out, _) = run_ok(&[s(&pdf)]);
+    let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
+    assert_eq!(md.matches("[image p.1]").count(), 1, "{md}");
+    assert!(link_lines(&md).is_empty(), "{md}");
+    assert!(
+        image_files(&d).is_none(),
+        "no image folder for small images"
+    );
+    assert!(!out.contains("saved"), "{out}");
+}
+
+#[test]
+fn text_only_pdf_makes_no_image_folder() {
+    let d = workdir("textonly");
+    let pdf = write_pdf(&d, &[FixturePage::Text("just text")]);
+    let (out, _) = run_ok(&[s(&pdf)]);
+    assert!(image_files(&d).is_none());
+    assert_eq!(out, format!("wrote {}\n", d.join("doc.md").display()));
+}
+
+#[test]
+fn pdf_names_with_spaces_get_wrapped_links() {
+    let d = workdir("spaces");
+    let pdf = d.join("my report.pdf");
+    std::fs::write(&pdf, build(&[FixturePage::TextAndFigure("fig")])).unwrap();
+    run_ok(&[s(&pdf)]);
+    let md = std::fs::read_to_string(d.join("my report.md")).unwrap();
+    assert_eq!(
+        link_lines(&md),
+        ["![image p.1](<my report_images/p1_1.png>)"],
+        "{md}"
+    );
+    assert!(d.join("my report_images/p1_1.png").is_file());
 }
 
 #[test]
@@ -430,48 +506,52 @@ fn mixed_digital_and_scanned_pages() {
             FixturePage::Scan(KO_SCAN),
         ],
     );
-    let (out, _) = run_ok(&[s(&pdf), "--models", s(&models())]);
+    run_ok(&[s(&pdf)]);
     let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
-    assert!(md.contains("digital page text"), "{md}");
-    assert!(md.contains("객체지향") && md.contains("책임"), "{md}");
-    assert!(
-        out.contains("OCR pages: 1") && out.contains("- p.2 confidence"),
-        "{out}"
-    );
-}
-
-#[test]
-fn scanned_table_is_plain_text() {
-    let d = workdir("scantable");
-    let pdf = write_pdf(&d, &[FixturePage::Scan(KO_TABLE_SCAN)]);
-    run_ok(&[s(&pdf), "--models", s(&models())]);
-    let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
-    for cell in ["외환보유액", "4,431.6", "유가증권", "3,824.3"] {
-        assert!(md.contains(cell), "missing {cell}: {md}");
-    }
-    assert!(
-        !md.lines().any(|l| l.starts_with('|')) && !md.contains("<table"),
+    let p2 = md.find("<!-- p.2 -->").unwrap();
+    assert!(md[..p2].contains("digital page text"), "{md}");
+    assert_eq!(
+        link_lines(&md[p2..]),
+        ["![image p.2](doc_images/p2_1.png)"],
         "{md}"
     );
+    assert!(!md.contains("객체지향"), "no OCR text expected: {md}");
 }
 
 #[test]
-fn digital_pdf_reports_no_ocr_pages() {
-    let d = workdir("noocr");
-    let pdf = write_pdf(&d, &[FixturePage::Text("just text")]);
-    let (out, _) = run_ok(&[s(&pdf), "--models", "/nonexistent"]);
-    assert!(out.contains("OCR pages: none"), "{out}");
+fn scan_page_is_one_link() {
+    let d = workdir("scantable");
+    let pdf = write_pdf(&d, &[FixturePage::Scan(KO_TABLE_SCAN)]);
+    run_ok(&[s(&pdf)]);
+    let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
+    assert_eq!(
+        md, "<!-- p.1 -->\n\n![image p.1](doc_images/p1_1.png)\n\n",
+        "only the marker and the link expected"
+    );
 }
 
 #[test]
-fn missing_models_fail_only_when_ocr_needed() {
-    let d = workdir("nomodels");
-    let pdf = write_pdf(&d, &[FixturePage::Scan(KO_SCAN)]);
-    let o = run(&[s(&pdf), "--models", "/nonexistent"]);
-    assert_eq!(o.status.code(), Some(4));
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("det.onnx") && err.contains("README"), "{err}");
-    assert!(!d.join("doc.md").exists());
+fn blank_page_has_only_its_marker() {
+    let d = workdir("blank");
+    let pdf = d.join("doc.pdf");
+    std::fs::write(
+        &pdf,
+        raw_pdf(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>".to_vec(),
+            ),
+        ]),
+    )
+    .unwrap();
+    run_ok(&[s(&pdf)]);
+    assert_eq!(
+        std::fs::read_to_string(d.join("doc.md")).unwrap(),
+        "<!-- p.1 -->\n\n"
+    );
+    assert!(image_files(&d).is_none());
 }
 
 /// 새 네트워크 namespace 안에서 실행한다(loopback조차 내려가 있음).
@@ -480,42 +560,43 @@ fn missing_models_fail_only_when_ocr_needed() {
 #[test]
 fn converts_scan_with_network_disabled() {
     let d = workdir("offline");
-    let pdf = write_pdf(&d, &[FixturePage::Scan(KO_SCAN)]);
+    let pdf = write_pdf(
+        &d,
+        &[
+            FixturePage::Scan(KO_SCAN),
+            FixturePage::TextAndFigure("fig"),
+        ],
+    );
     let o = Command::new("unshare")
-        .args([
-            "-rn",
-            env!("CARGO_BIN_EXE_pdf2md"),
-            s(&pdf),
-            "--models",
-            s(&models()),
-        ])
+        .args(["-rn", env!("CARGO_BIN_EXE_pdf2md"), s(&pdf)])
         .output()
         .expect("unshare (util-linux) is required for this test");
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    assert!(
-        std::fs::read_to_string(d.join("doc.md"))
-            .unwrap()
-            .contains("객체지향")
-    );
+    assert_eq!(image_files(&d).unwrap(), ["p1_1.png", "p2_1.png"]);
 }
 
 #[test]
-fn scan_split_into_two_images_is_read_completely() {
+fn scan_split_into_two_images_becomes_one_image() {
     let d = workdir("splitscan");
     let pdf = write_pdf(&d, &[FixturePage::SplitScan]);
-    let (out, _) = run_ok(&[s(&pdf), "--models", s(&models())]);
+    run_ok(&[s(&pdf)]);
     let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
-    assert!(
-        md.contains("위쪽 조각의 첫 번째") && md.contains("아래쪽 조각의 두 번째"),
+    assert_eq!(
+        link_lines(&md),
+        ["![image p.1](doc_images/p1_1.png)"],
         "{md}"
     );
     assert!(
-        !md.contains("[image p.1]"),
-        "scan strips are not figures: {md}"
+        !md.contains("[image p.1]\n"),
+        "strips are not small images: {md}"
     );
+    // 두 띠를 합쳐서 렌더링으로 잘라낸다. 높이가 띠 하나보다 커야 한다.
+    let img = image::open(d.join("doc_images/p1_1.png")).unwrap();
     assert!(
-        out.contains("- p.1 confidence") && !out.contains("partial"),
-        "{out}"
+        img.height() as f32 > img.width() as f32 * 0.4,
+        "{}x{}",
+        img.width(),
+        img.height()
     );
 }
 
@@ -523,35 +604,48 @@ fn scan_split_into_two_images_is_read_completely() {
 fn scan_keeps_text_layer_header_and_page_number() {
     let d = workdir("headerscan");
     let pdf = write_pdf(&d, &[FixturePage::ScanWithHeader]);
-    run_ok(&[s(&pdf), "--models", s(&models())]);
+    run_ok(&[s(&pdf)]);
     let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
-    for want in ["ACME REPORT", "Page 12", "스캔 본문은 이미지 안에"] {
+    for want in [
+        "ACME REPORT",
+        "Page 12",
+        "![image p.1](doc_images/p1_1.png)",
+    ] {
         assert!(md.contains(want), "missing {want}: {md}");
     }
-}
-
-#[test]
-fn hybrid_page_ocrs_every_image_region() {
-    let d = workdir("hybrid");
-    let pdf = write_pdf(&d, &[FixturePage::TwoFigures(400.0)]);
-    let (out, _) = run_ok(&[s(&pdf), "--models", s(&models())]);
-    let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
     assert!(
-        out.contains("OCR pages: 1"),
-        "page should be OCR'd as hybrid: {out}\n{md}"
+        !md.contains("스캔 본문은 이미지 안에"),
+        "no OCR text expected: {md}"
     );
-    for want in ["Two figures follow.", "첫째 그림", "둘째 그림"] {
-        assert!(md.contains(want), "missing {want}: {md}");
-    }
 }
 
 #[test]
-fn same_size_figures_get_one_placeholder_each() {
-    let d = workdir("twofigs");
-    let pdf = write_pdf(&d, &[FixturePage::TwoFigures(200.0)]);
-    run_ok(&[s(&pdf), "--models", s(&models())]);
-    let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
-    assert_eq!(md.matches("[image p.1]").count(), 2, "{md}");
+fn separate_figures_get_one_file_each_top_down() {
+    for (name, width) in [("twofigs", 200.0), ("hybrid", 400.0)] {
+        let d = workdir(name);
+        let pdf = write_pdf(&d, &[FixturePage::TwoFigures(width)]);
+        run_ok(&[s(&pdf)]);
+        let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
+        assert!(md.contains("Two figures follow."), "{md}");
+        assert!(!md.contains("첫째 그림"), "figure text is not OCR'd: {md}");
+        assert_eq!(
+            link_lines(&md),
+            [
+                "![image p.1](doc_images/p1_1.png)",
+                "![image p.1](doc_images/p1_2.png)"
+            ],
+            "{md}"
+        );
+        // 위쪽 그림(FIG_A)이 1번이다.
+        let saved = image::open(d.join("doc_images/p1_1.png"))
+            .unwrap()
+            .to_rgb8();
+        let fig_a = image::load_from_memory(FIG_A).unwrap().to_rgb8();
+        assert_eq!(
+            saved, fig_a,
+            "{name}: first link should be the upper figure"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -593,25 +687,25 @@ fn write_failure_has_its_own_exit_code() {
 const VECTOR_TEXT: &[u8] = include_bytes!("fixtures/vector_text.pdf");
 
 #[test]
-fn scan_with_crop_box_is_read() {
+fn scan_with_crop_box_is_one_link() {
     let d = workdir("cropbox");
     let plain = write_pdf(&d, &[FixturePage::Scan(KO_SCAN)]);
     let cropped = d.join("cropped.pdf");
     let mut pdf = Pdf::open(&plain).unwrap();
-    // MediaBox보다 작고 원점도 다르다. 스캔 글자(x 약 30..500pt, y 400..600)는 전부 보인다.
     pdf.set_page_crop_box(0, [20.0, 300.0, 575.0, 700.0])
         .unwrap();
     pdf.save(&cropped).unwrap();
-    let (out, _) = run_ok(&[s(&cropped), "--models", s(&models())]);
+    run_ok(&[s(&cropped)]);
     let md = std::fs::read_to_string(d.join("cropped.md")).unwrap();
-    assert!(
-        md.contains("객체지향") && md.contains("책임"),
-        "{out}\n{md}"
+    assert_eq!(
+        link_lines(&md),
+        ["![image p.1](cropped_images/p1_1.png)"],
+        "{md}"
     );
 }
 
 #[test]
-fn scan_split_into_small_tiles_is_read() {
+fn scan_split_into_small_tiles_is_one_image() {
     // 1200x300 px 스캔을 100x75 px 타일 48개로 자른다. 타일 하나는 페이지 면적의 약 0.37%다.
     let scan = image::load_from_memory(KO_SCAN).unwrap();
     let (cols, rows) = (12u32, 4u32);
@@ -639,25 +733,51 @@ fn scan_split_into_small_tiles_is_read() {
     let d = workdir("tiles");
     let pdf = d.join("doc.pdf");
     std::fs::write(&pdf, b.build().unwrap()).unwrap();
-    let (out, _) = run_ok(&[s(&pdf), "--models", s(&models())]);
+    run_ok(&[s(&pdf)]);
     let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
-    assert!(
-        md.contains("객체지향") && md.contains("책임"),
-        "{out}\n{md}"
+    assert_eq!(
+        link_lines(&md),
+        ["![image p.1](doc_images/p1_1.png)"],
+        "{md}"
     );
-    assert!(out.contains("- p.1 confidence"), "{out}");
-    assert!(md.matches("[image p.1]").count() < 48, "{md}");
+    assert!(
+        !md.contains("[image p.1]\n"),
+        "tiles are not small images: {md}"
+    );
 }
 
 #[test]
-fn vector_outline_text_is_ocrd() {
+fn vector_outline_page_is_rendered() {
     let d = workdir("vector");
     let pdf = d.join("doc.pdf");
     std::fs::write(&pdf, VECTOR_TEXT).unwrap();
-    let (out, _) = run_ok(&[s(&pdf), "--models", s(&models())]);
+    run_ok(&[s(&pdf)]);
     let md = std::fs::read_to_string(d.join("doc.md")).unwrap();
-    assert!(md.contains("VECTOR") && md.contains("2026"), "{out}\n{md}");
-    assert!(out.contains("- p.1 confidence"), "{out}");
+    assert_eq!(
+        link_lines(&md),
+        ["![image p.1](doc_images/p1_page.png)"],
+        "{md}"
+    );
+    assert!(image::open(d.join("doc_images/p1_page.png")).is_ok());
+}
+
+#[test]
+fn image_folder_write_failure_exits_6() {
+    let d = workdir("imgfail");
+    let pdf = write_pdf(&d, &[FixturePage::TextAndFigure("fig")]);
+    std::fs::write(d.join("doc_images"), b"a file in the way").unwrap();
+    let o = run(&[s(&pdf)]);
+    assert_eq!(o.status.code(), Some(6));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cannot write"));
+    assert!(!d.join("doc.md").exists(), "md is written after the images");
+}
+
+#[test]
+fn models_option_is_gone() {
+    let d = workdir("models");
+    let pdf = write_pdf(&d, &[FixturePage::Text("x")]);
+    let o = run(&[s(&pdf), "--models", "/tmp"]);
+    assert_eq!(o.status.code(), Some(2));
 }
 
 #[test]

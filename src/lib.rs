@@ -1,38 +1,33 @@
-//! PDF를 Markdown으로 변환한다. 스캔 페이지는 오프라인 한국어 OCR(pdf_oxide + tract)로 읽는다.
+//! PDF를 Markdown으로 변환한다. 디지털 글자는 text layer에서 평문으로 꺼내고,
+//! 그림과 스캔은 이미지 파일로 저장해서 링크로 남긴다(replace-ocr-with-image-links).
 
-use image::{DynamicImage, RgbaImage};
+use image::{DynamicImage, ImageFormat, RgbaImage};
 use pdf_oxide::PdfDocument;
 use pdf_oxide::converters::ConversionOptions;
 use pdf_oxide::document::PageInfo;
-use pdf_oxide::extractors::images::PdfImage;
-use pdf_oxide::ocr::{OcrConfig, OcrEngine, PageType, detect_page_type};
+use pdf_oxide::extractors::images::{PdfFilter, PdfImageHandle};
 use pdf_oxide::rendering::{RenderOptions, render_page};
 use std::fmt;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-/// OCR 평균 신뢰도가 이 값보다 낮은 페이지는 보고에 `(low)`로 표시한다(add-pdf2md-skill design D6).
-pub const LOW_CONFIDENCE: f32 = 0.90;
-/// 모델 디렉터리에 있어야 하는 파일(add-pdf2md-skill design D8, add-release-and-plugin design D4).
-/// 사전은 공식 recognition 저장소의 `inference.yml` 안 `character_dict` 목록에서 읽는다.
-pub const MODEL_FILES: [&str; 3] = ["det.onnx", "rec.onnx", "inference.yml"];
-/// OCR할 이미지 영역을 잘라낼 때 쓰는 렌더링 해상도(fix-review-findings design D1).
+/// 타일 이미지 크롭과 도형만 있는 페이지에 쓰는 렌더링 해상도.
 const RENDER_DPI: u32 = 200;
-/// 합친 이미지 영역이 페이지 면적의 이 비율보다 작으면(로고, 아이콘) OCR하지 않는다.
+/// 합친 이미지 영역이 페이지 면적의 이 비율보다 작으면(로고, 아이콘) 저장하지 않고 `[image p.N]`만 남긴다.
 const MIN_IMAGE_AREA: f32 = 0.005;
-
-pub struct OcrPage {
-    pub page: usize,
-    pub confidence: f32,
-    /// 렌더링 실패 등으로 페이지 이미지 내용 일부만 OCR했다.
-    pub partial: bool,
-}
+/// `extract_images`의 기본 필터와 같게 이보다 작은 이미지는 아예 세지 않는다(design D5, spike 1.1).
+const MIN_IMAGE_PIXELS: u32 = 8;
+/// 렌더링 결과에서 RGB 중 하나라도 이 값보다 어두우면 무언가 그려진 픽셀로 본다(design D4).
+const INK_LEVEL: u8 = 250;
 
 /// 사각형 `(x0, y0, x1, y1)`. 렌더링 결과의 픽셀 좌표(왼쪽 위 원점)나 PDF 좌표(왼쪽 아래 원점)에 쓴다.
 type Px = (f32, f32, f32, f32);
 
+/// 변환 결과. 파일 쓰기는 호출하는 쪽이 성공한 뒤에 한다.
 pub struct Conversion {
     pub markdown: String,
-    pub ocr_pages: Vec<OcrPage>,
+    /// `image_dir`에 쓸 `(파일 이름, 바이트)`. 비어 있으면 폴더를 만들지 않는다.
+    pub images: Vec<(String, Vec<u8>)>,
 }
 
 #[derive(Debug)]
@@ -41,30 +36,14 @@ pub enum Error {
     Usage(String),
     /// 입력 PDF를 열거나 읽을 수 없다(손상, 열람 암호).
     Unreadable(String),
-    /// OCR이 필요한데 모델 파일이 없다.
-    MissingModels {
-        dir: PathBuf,
-        missing: Vec<&'static str>,
-    },
-    /// OCR 모델 로드나 실행에 실패했다.
-    Ocr(String),
-    /// 변환은 했지만 출력 `.md` 파일을 쓸 수 없다.
+    /// 변환은 했지만 `.md`나 이미지 파일을 쓸 수 없다.
     Write(String),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Usage(m) | Error::Unreadable(m) | Error::Ocr(m) | Error::Write(m) => {
-                f.write_str(m)
-            }
-            Error::MissingModels { dir, missing } => write!(
-                f,
-                "OCR models missing in {}: {}. Place det.onnx, rec.onnx and inference.yml there \
-                 (see README), or set PDF2MD_MODEL_DIR / --models.",
-                dir.display(),
-                missing.join(", ")
-            ),
+            Error::Usage(m) | Error::Unreadable(m) | Error::Write(m) => f.write_str(m),
         }
     }
 }
@@ -83,12 +62,15 @@ pub fn parse_range(s: &str) -> Result<(usize, usize), Error> {
     Ok((a, b))
 }
 
-/// PDF의 지정 범위(없으면 전체)를 Markdown으로 바꾼다. OCR이 필요한 페이지가 있을 때만 모델을 읽는다.
-pub fn convert(
-    pdf: &Path,
-    range: Option<(usize, usize)>,
-    model_dir: &Path,
-) -> Result<Conversion, Error> {
+/// 이미지 폴더: PDF와 같은 디렉터리의 `<PDF 이름>_images`. 이름은 OS 바이트 그대로 둔다.
+pub fn image_dir(pdf: &Path) -> PathBuf {
+    let mut name = pdf.file_stem().unwrap_or_default().to_os_string();
+    name.push("_images");
+    pdf.with_file_name(name)
+}
+
+/// PDF의 지정 범위(없으면 전체)를 Markdown으로 바꾼다.
+pub fn convert(pdf: &Path, range: Option<(usize, usize)>) -> Result<Conversion, Error> {
     let unreadable =
         |e: &dyn fmt::Display| Error::Unreadable(format!("cannot read {}: {e}", pdf.display()));
     let doc = PdfDocument::open(pdf).map_err(|e| unreadable(&e))?;
@@ -106,188 +88,193 @@ pub fn convert(
             "page range {first}-{last} exceeds page count {count}"
         )));
     }
-
-    let pages: Vec<(usize, PageType)> = (first - 1..last)
-        .map(|p| Ok((p, detect_page_type(&doc, p).map_err(|e| unreadable(&e))?)))
-        .collect::<Result<_, Error>>()?;
-    let needs_ocr = pages.iter().any(|(_, t)| *t != PageType::NativeText);
-    let engine = if needs_ocr {
-        Some(load_engine(model_dir)?)
-    } else {
-        None
-    };
+    // 링크에 넣는 폴더 이름. UTF-8이 아닌 이름은 손실 변환된다(design D6, 알려진 한계).
+    let dir_name = image_dir(pdf)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
 
     let opts = ConversionOptions::default();
     let mut markdown = String::new();
-    let mut ocr_pages = Vec::new();
-    for (p, kind) in pages {
-        markdown.push_str(&format!("<!-- p.{} -->\n\n", p + 1));
-        // 머리글, 쪽 번호, 본문 같은 디지털 글자는 항상 text layer에서 가져온다. OCR하지 않는다.
+    let mut images = Vec::new();
+    for p in first - 1..last {
+        let n = p + 1;
+        markdown.push_str(&format!("<!-- p.{n} -->\n\n"));
         // to_markdown 대신 서식 없는 평문을 쓴다. to_markdown은 Type 3 글꼴에서 문장을 조각내고
         // 상자 레이아웃을 가짜 표로 만든다(simplify-text-extraction design D1).
-        let mut body = doc
+        let body = doc
             .to_plain_text(p, &opts)
             .map_err(|e| unreadable(&e))?
             .trim_end()
             .to_string();
-        let images = doc.extract_images(p).unwrap_or_default();
-        let mut figures = images.len();
-        if let (Some(engine), PageType::ScannedPage | PageType::HybridPage) = (&engine, &kind) {
-            eprintln!("OCR p.{}", p + 1);
-            if let Some(o) = ocr_images(&doc, p, &images, engine, body.trim().is_empty())? {
-                ocr_pages.push(OcrPage {
-                    page: p + 1,
-                    confidence: o.confidence,
-                    partial: o.partial,
-                });
-                if !o.text.is_empty() {
-                    body = [body, o.text]
-                        .iter()
-                        .filter(|s| !s.is_empty())
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
+        if !body.is_empty() {
+            markdown.push_str(&body);
+            markdown.push_str("\n\n");
+        }
+        let mut page = PageImages::collect(&doc, p).map_err(|e| unreadable(&e))?;
+        let mut saved = page.save(&doc, p);
+        if body.trim().is_empty() && page.handles.is_empty() {
+            // text layer도 이미지도 없는 페이지: 도형으로 그린 글자일 수 있으니 페이지를 그려 본다(design D4).
+            saved.extend(render_whole_page(&doc, p).map(|b| (format!("p{n}_page.png"), b)));
+        }
+        for (name, bytes) in saved {
+            markdown.push_str(&image_link(n, &dir_name, &name));
+            markdown.push_str("\n\n");
+            images.push((name, bytes));
+        }
+        for _ in 0..page.small + page.failed {
+            markdown.push_str(&format!("[image p.{n}]\n\n"));
+        }
+    }
+    Ok(Conversion { markdown, images })
+}
+
+/// 한 페이지의 이미지를 영역으로 나눈 결과(design D2).
+struct PageImages<'d> {
+    handles: Vec<PdfImageHandle<'d>>,
+    /// 저장할 영역과 그 안의 이미지 번호. 위에서 아래 순서.
+    big: Vec<(Px, Vec<usize>)>,
+    /// 저장하지 않는 작은 이미지 수.
+    small: usize,
+    /// 저장하려다 실패해서 placeholder로 돌린 이미지 수. `save` 뒤에 채워진다.
+    failed: usize,
+    info: PageInfo,
+}
+
+impl<'d> PageImages<'d> {
+    /// 이미지를 디코딩하지 않고 위치만 읽어 영역을 나눈다.
+    fn collect(doc: &'d PdfDocument, p: usize) -> pdf_oxide::error::Result<Self> {
+        let info = doc.get_page_info(p)?;
+        let handles: Vec<_> = doc
+            .page_image_handles(p)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| h.width >= MIN_IMAGE_PIXELS && h.height >= MIN_IMAGE_PIXELS)
+            .collect();
+        let regions = handles
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let b = h.bbox;
+                ((b.x, b.y, b.x + b.width, b.y + b.height), vec![i])
+            })
+            .collect();
+        let (big, small) = split_regions(merge_regions(regions), render_box(&info));
+        Ok(Self {
+            handles,
+            big,
+            small,
+            failed: 0,
+            info,
+        })
+    }
+
+    /// 저장할 영역마다 `(파일 이름, 바이트)`를 만든다. 만들지 못한 영역은 이미지마다 placeholder로 돌린다.
+    fn save(&mut self, doc: &PdfDocument, p: usize) -> Vec<(String, Vec<u8>)> {
+        let mut rendered: Option<Option<RgbaImage>> = None; // 타일 영역이 있을 때만 한 번 렌더링한다
+        let mut out = Vec::new();
+        for (r, idx) in &self.big {
+            let made = if let [i] = idx[..] {
+                single_image(&self.handles[i])
+            } else {
+                let page = rendered.get_or_insert_with(|| render(doc, p));
+                page.as_ref().and_then(|pg| crop_png(pg, *r, &self.info))
+            };
+            match made {
+                Some((ext, bytes)) => {
+                    out.push((format!("p{}_{}.{ext}", p + 1, out.len() + 1), bytes))
                 }
-                // 스캔 페이지에서 OCR한 이미지는 스캔 자체라 그림이 아니다. placeholder에서 뺀다(fix-review-findings design D4).
-                if kind == PageType::ScannedPage {
-                    figures -= o.images;
+                None => {
+                    eprintln!("warning: could not save an image on page {}", p + 1);
+                    self.failed += idx.len();
                 }
             }
         }
-        markdown.push_str(&body);
-        markdown.push_str("\n\n");
-        for _ in 0..figures {
-            markdown.push_str(&format!("[image p.{}]\n\n", p + 1));
-        }
+        out
     }
-    Ok(Conversion {
-        markdown,
-        ocr_pages,
-    })
 }
 
-struct PageOcr {
-    text: String,
-    confidence: f32,
-    partial: bool,
-    /// `text`에 내용이 들어간 embedded image 수.
-    images: usize,
-}
-
-/// 페이지 `p`에 보이는 이미지 내용을 OCR한다(fix-review-findings, fix-scan-ocr-coverage design D1~D3).
-/// 1. 이미지 영역을 먼저 합치고, `MIN_IMAGE_AREA`보다 작은 영역은 버린다.
-/// 2. 페이지를 한 번 렌더링해서 남은 영역을 위에서 아래 순서로 잘라 OCR한다.
-/// 3. 남은 영역이 없는데 text layer도 없으면(벡터 도형 글자) 페이지 전체를 OCR한다.
-/// 렌더링이나 이미지 위치 파악에 실패하면 가장 큰 이미지만 OCR하고 partial로 표시한다.
-/// OCR할 것이 없으면 `None`.
-fn ocr_images(
-    doc: &PdfDocument,
-    p: usize,
-    images: &[PdfImage],
-    engine: &OcrEngine,
-    no_text_layer: bool,
-) -> Result<Option<PageOcr>, Error> {
-    let ocr_err = |e: &dyn fmt::Display| Error::Ocr(format!("OCR failed on page {}: {e}", p + 1));
-    let largest = |images: &[PdfImage]| -> Result<Option<PageOcr>, Error> {
-        let Some(img) = images
-            .iter()
-            .max_by_key(|i| i.width() as u64 * i.height() as u64)
-        else {
-            return Ok(None);
-        };
-        let out = engine
-            .ocr_image(&img.to_dynamic_image().map_err(|e| ocr_err(&e))?)
-            .map_err(|e| ocr_err(&e))?;
-        Ok(Some(PageOcr {
-            text: out.text_in_reading_order(),
-            confidence: out.total_confidence,
-            partial: true,
-            images: 1,
-        }))
-    };
-    if images.iter().any(|i| i.bbox().is_none()) {
-        return largest(images); // 위치(bbox)를 모르는 이미지가 있으면 영역을 잘라낼 수 없다
+/// 이미지 하나를 파일 바이트로 만든다. RGB/회색조 JPEG는 원본 그대로, 나머지는 PNG(design D3).
+fn single_image(h: &PdfImageHandle) -> Option<(&'static str, Vec<u8>)> {
+    if h.filter_chain == [PdfFilter::DCTDecode] && h.color_space.components() != 4 {
+        return h.raw_compressed_bytes().ok().map(|b| ("jpg", b));
     }
-    let info = doc.get_page_info(p).map_err(|e| ocr_err(&e))?;
-    let bx = render_box(&info);
-    let box_area = (bx.2 - bx.0) * (bx.3 - bx.1);
-    // 먼저 합쳐야 작은 타일 여러 개로 나뉜 스캔도 하나의 큰 영역이 되어 면적 기준을 통과한다.
-    let regions: Vec<(Px, usize)> = images
-        .iter()
-        .map(|i| {
-            let b = i.bbox().unwrap();
-            ((b.x, b.y, b.x + b.width, b.y + b.height), 1)
-        })
-        .collect();
-    let kept: Vec<(Px, usize)> = merge_regions(regions)
-        .into_iter()
-        .filter(|(r, _)| (r.2 - r.0) * (r.3 - r.1) >= MIN_IMAGE_AREA * box_area)
-        .collect();
-    if kept.is_empty() && !no_text_layer {
-        return Ok(None);
-    }
-    let rendered = render_page(doc, p, &RenderOptions::with_dpi(RENDER_DPI).as_raw())
+    h.decode()
+        .and_then(|img| img.to_png_bytes())
         .ok()
-        .and_then(|r| RgbaImage::from_raw(r.width, r.height, r.data));
-    let Some(page) = rendered else {
-        return if kept.is_empty() {
-            Ok(None)
-        } else {
-            largest(images)
-        };
-    };
+        .map(|b| ("png", b))
+}
 
-    let dims = page.dimensions();
-    let mut crops: Vec<(Px, usize)> = if kept.is_empty() {
-        // text layer 없이 벡터 도형만 있는 페이지(도형으로 그린 글자): 페이지 전체를 OCR한다.
-        vec![((0.0, 0.0, dims.0 as f32, dims.1 as f32), 0)]
-    } else {
-        kept.iter()
-            .map(|(r, n)| {
-                (
-                    to_raster((r.0, r.1, r.2 - r.0, r.3 - r.1), bx, info.rotation, dims),
-                    *n,
-                )
-            })
-            .collect()
-    };
-    crops.sort_by(|a, b| a.0.1.total_cmp(&b.0.1));
-    let (mut texts, mut weighted, mut spans, mut used) = (Vec::new(), 0.0f32, 0usize, 0usize);
-    for (r, n) in crops {
-        let (x, y) = (r.0.max(0.0) as u32, r.1.max(0.0) as u32);
-        if x >= page.width() || y >= page.height() {
-            continue;
-        }
-        let (w, h) = (
-            ((r.2 - r.0) as u32).min(page.width() - x),
-            ((r.3 - r.1) as u32).min(page.height() - y),
-        );
-        if w == 0 || h == 0 {
-            continue;
-        }
-        used += n;
-        let crop = image::imageops::crop_imm(&page, x, y, w, h).to_image();
-        let out = engine
-            .ocr_image(&DynamicImage::ImageRgba8(crop))
-            .map_err(|e| ocr_err(&e))?;
-        weighted += out.total_confidence * out.spans.len() as f32;
-        spans += out.spans.len();
-        let t = out.text_in_reading_order();
-        if !t.is_empty() {
-            texts.push(t);
-        }
+fn render(doc: &PdfDocument, p: usize) -> Option<RgbaImage> {
+    render_page(doc, p, &RenderOptions::with_dpi(RENDER_DPI).as_raw())
+        .ok()
+        .and_then(|r| RgbaImage::from_raw(r.width, r.height, r.data))
+}
+
+/// 렌더링한 페이지에서 PDF 좌표의 영역 `r`을 잘라 PNG로 만든다(타일로 나뉜 이미지).
+fn crop_png(page: &RgbaImage, r: Px, info: &PageInfo) -> Option<(&'static str, Vec<u8>)> {
+    let px = to_raster(
+        (r.0, r.1, r.2 - r.0, r.3 - r.1),
+        render_box(info),
+        info.rotation,
+        page.dimensions(),
+    );
+    let (x, y) = (px.0.max(0.0) as u32, px.1.max(0.0) as u32);
+    if x >= page.width() || y >= page.height() {
+        return None;
     }
-    let confidence = if spans == 0 {
-        0.0
+    let w = ((px.2 - px.0) as u32).min(page.width() - x);
+    let h = ((px.3 - px.1) as u32).min(page.height() - y);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let crop = image::imageops::crop_imm(page, x, y, w, h).to_image();
+    png(crop).map(|b| ("png", b))
+}
+
+/// 도형만 있는 페이지를 그려서 PNG로 만든다. 아무것도 그려지지 않았으면 `None`.
+fn render_whole_page(doc: &PdfDocument, p: usize) -> Option<Vec<u8>> {
+    let page = render(doc, p)?;
+    has_ink(page.as_raw()).then(|| png(page)).flatten()
+}
+
+fn png(img: RgbaImage) -> Option<Vec<u8>> {
+    // 렌더러가 흰 배경을 칠하므로 알파는 버린다(파일이 작아진다).
+    let mut buf = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(img).to_rgb8())
+        .write_to(&mut buf, ImageFormat::Png)
+        .ok()?;
+    Some(buf.into_inner())
+}
+
+/// RGBA 픽셀 중 흰색이 아닌(무언가 그려진) 것이 있는가.
+fn has_ink(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4)
+        .any(|px| px[3] > 0 && px[..3].iter().any(|&c| c < INK_LEVEL))
+}
+
+/// `![image p.N](폴더/파일)`. 경로에 공백·괄호·꺾쇠가 있으면 `<...>`로 감싼다(design D6).
+/// 퍼센트 인코딩은 쓰지 않는다. 에이전트가 경로를 그대로 파일 열기에 넘길 수 있게 하려는 것이다.
+fn image_link(page: usize, dir: &str, file: &str) -> String {
+    let path = format!("{dir}/{file}");
+    if path.contains([' ', '(', ')', '<', '>']) {
+        let path = path.replace('<', "\\<").replace('>', "\\>");
+        format!("![image p.{page}](<{path}>)")
     } else {
-        weighted / spans as f32
-    };
-    Ok(Some(PageOcr {
-        text: texts.join("\n\n"),
-        confidence,
-        partial: false,
-        images: used,
-    }))
+        format!("![image p.{page}]({path})")
+    }
+}
+
+/// 영역을 저장할 것(면적 비율 `MIN_IMAGE_AREA` 이상, 위에서 아래 순서)과 작은 이미지 수로 나눈다.
+fn split_regions(regions: Vec<(Px, Vec<usize>)>, page: Px) -> (Vec<(Px, Vec<usize>)>, usize) {
+    let page_area = (page.2 - page.0) * (page.3 - page.1);
+    let (mut big, small): (Vec<_>, Vec<_>) = regions
+        .into_iter()
+        .partition(|(r, _)| (r.2 - r.0) * (r.3 - r.1) >= MIN_IMAGE_AREA * page_area);
+    // PDF 좌표는 위로 갈수록 y가 크다. 위쪽 변이 높은 영역부터.
+    big.sort_by(|a, b| b.0.3.total_cmp(&a.0.3));
+    (big, small.iter().map(|(_, i)| i.len()).sum())
 }
 
 /// 렌더러가 그리는 페이지 영역: MediaBox ∩ CropBox, 둘이 겹치지 않으면 MediaBox.
@@ -333,122 +320,22 @@ fn to_raster(r: (f32, f32, f32, f32), page: Px, rot: i32, raster: (u32, u32)) ->
     (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
 }
 
-/// 겹치거나 맞닿은 영역을 하나로 합친다(띠나 타일로 나뉜 스캔이 한 영역이 됨).
-/// 합친 영역마다 들어간 이미지 수를 더해 둔다.
-fn merge_regions(regions: Vec<(Px, usize)>) -> Vec<(Px, usize)> {
+/// 겹치거나 맞닿은 영역을 하나로 합친다(띠나 타일로 나뉜 이미지가 한 영역이 됨).
+/// 합친 영역마다 들어간 이미지 번호를 모아 둔다.
+fn merge_regions(regions: Vec<(Px, Vec<usize>)>) -> Vec<(Px, Vec<usize>)> {
     const SLACK: f32 = 1.0;
-    let mut merged: Vec<(Px, usize)> = Vec::new();
-    for (mut q, mut n) in regions {
+    let mut merged: Vec<(Px, Vec<usize>)> = Vec::new();
+    for (mut q, mut ids) in regions {
         while let Some(i) = merged.iter().position(|(m, _)| {
             q.0 <= m.2 + SLACK && m.0 <= q.2 + SLACK && q.1 <= m.3 + SLACK && m.1 <= q.3 + SLACK
         }) {
             let (m, k) = merged.remove(i);
             q = (q.0.min(m.0), q.1.min(m.1), q.2.max(m.2), q.3.max(m.3));
-            n += k;
+            ids.extend(k);
         }
-        merged.push((q, n));
+        merged.push((q, ids));
     }
     merged
-}
-
-/// 모델 디렉터리에서 OCR 엔진을 만든다. 파일이 없으면 다운로드하지 않고 `MissingModels`로 실패한다.
-fn load_engine(dir: &Path) -> Result<OcrEngine, Error> {
-    let missing: Vec<_> = MODEL_FILES
-        .into_iter()
-        .filter(|f| !dir.join(f).is_file())
-        .collect();
-    if !missing.is_empty() {
-        return Err(Error::MissingModels {
-            dir: dir.to_path_buf(),
-            missing,
-        });
-    }
-    let load_err = |e: &dyn fmt::Display| {
-        Error::Ocr(format!(
-            "cannot load OCR models from {}: {e}",
-            dir.display()
-        ))
-    };
-    let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| load_err(&e));
-    let yml = String::from_utf8(read("inference.yml")?).map_err(|e| load_err(&e))?;
-    let dict = dict_from_inference_yml(&yml)
-        .ok_or_else(|| load_err(&"no character_dict list in inference.yml"))?;
-    // 기본 설정이 고른 모델에 맞다: detection은 긴 변 960, recognition 입력 높이 48(add-pdf2md-skill design D8).
-    OcrEngine::from_bytes(
-        &read("det.onnx")?,
-        &read("rec.onnx")?,
-        &dict,
-        OcrConfig::default(),
-    )
-    .map_err(|e| load_err(&e))
-}
-
-/// PaddleOCR `inference.yml`의 `character_dict:` 목록을 한 줄에 한 글자인 사전 문자열로 바꾼다.
-/// YAML 전체가 아니라 이 목록 하나만 읽는다(add-release-and-plugin design D4). 목록이 없으면 `None`.
-fn dict_from_inference_yml(yml: &str) -> Option<String> {
-    let chars: Vec<String> = yml
-        .lines()
-        .skip_while(|l| l.trim_end() != "  character_dict:")
-        .skip(1)
-        .map_while(|l| l.strip_prefix("  - "))
-        .map(yaml_scalar)
-        .collect();
-    (!chars.is_empty()).then(|| chars.join("\n"))
-}
-
-/// 목록 항목 하나의 값을 꺼낸다. 작은따옴표(`''`는 `'`), 큰따옴표(`\\`, `\"`, `\n`, `\t`, `\uXXXX`),
-/// 따옴표 없음을 처리한다. 공식 사전에는 작은따옴표와 따옴표 없는 항목만 있다.
-fn yaml_scalar(v: &str) -> String {
-    let v = v.trim_end();
-    let quoted = |q: char| v.len() >= 2 && v.starts_with(q) && v.ends_with(q);
-    if quoted('\'') {
-        return v[1..v.len() - 1].replace("''", "'");
-    }
-    if !quoted('"') {
-        return v.to_string();
-    }
-    let (mut out, mut it) = (String::new(), v[1..v.len() - 1].chars());
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('u') => {
-                let hex: String = it.by_ref().take(4).collect();
-                out.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
-            }
-            Some(other) => out.push(other), // `\\`와 `\"`
-            None => {}
-        }
-    }
-    out
-}
-
-/// 표준 출력용 OCR 페이지 보고문(spec: OCR 페이지 보고). 사람이 바로 읽는 텍스트다.
-pub fn report(ocr_pages: &[OcrPage], low: f32) -> String {
-    if ocr_pages.is_empty() {
-        return "OCR pages: none\n".to_string();
-    }
-    let mut s = format!(
-        "OCR pages: {} (text was recognized from images and may contain errors)\n",
-        ocr_pages.len()
-    );
-    for o in ocr_pages {
-        let low_flag = if o.confidence < low { " (low)" } else { "" };
-        let partial_flag = if o.partial {
-            " (partial: only part of the page could be read)"
-        } else {
-            ""
-        };
-        s.push_str(&format!(
-            "- p.{} confidence {:.2}{low_flag}{partial_flag}\n",
-            o.page, o.confidence
-        ));
-    }
-    s
 }
 
 #[cfg(test)]
@@ -462,34 +349,6 @@ mod tests {
         for bad in ["0-2", "5-3", "a", "1-", ""] {
             assert!(parse_range(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn report_flags_low_and_partial() {
-        let pages = [
-            OcrPage {
-                page: 2,
-                confidence: 0.97,
-                partial: false,
-            },
-            OcrPage {
-                page: 4,
-                confidence: 0.85,
-                partial: false,
-            },
-            OcrPage {
-                page: 5,
-                confidence: 0.95,
-                partial: true,
-            },
-        ];
-        let r = report(&pages, LOW_CONFIDENCE);
-        assert!(r.contains("- p.2 confidence 0.97\n"));
-        assert!(r.contains("- p.4 confidence 0.85 (low)\n"));
-        assert!(
-            r.contains("- p.5 confidence 0.95 (partial: only part of the page could be read)\n")
-        );
-        assert_eq!(report(&[], LOW_CONFIDENCE), "OCR pages: none\n");
     }
 
     #[test]
@@ -557,43 +416,57 @@ mod tests {
     }
 
     #[test]
-    fn dict_list_is_read_with_quotes() {
-        let yml = r#"PostProcess:
-  name: CTCLabelDecode
-  character_dict:
-  - 가
-  - '!'
-  - ''''
-  - "\""
-  - "각"
-Next: 1
-"#;
-        assert_eq!(dict_from_inference_yml(yml).unwrap(), "가\n!\n'\n\"\n각");
-        assert!(dict_from_inference_yml("PostProcess:\n  name: x\n").is_none());
+    fn touching_tiles_merge_and_keep_image_ids() {
+        let tiles: Vec<(Px, Vec<usize>)> = (0..4)
+            .map(|i| ((i as f32 * 10.0, 0.0, (i + 1) as f32 * 10.0, 10.0), vec![i]))
+            .collect();
+        let far = ((500.0, 500.0, 505.0, 505.0), vec![4]);
+        let merged = merge_regions(tiles.into_iter().chain([far.clone()]).collect());
+        assert_eq!(merged.len(), 2);
+        let tiles = merged.iter().find(|(r, _)| r.0 == 0.0).unwrap();
+        assert_eq!(tiles.0, (0.0, 0.0, 40.0, 10.0));
+        let mut ids = tiles.1.clone();
+        ids.sort();
+        assert_eq!(ids, [0, 1, 2, 3]);
+        assert!(merged.contains(&far));
     }
 
-    /// 실제 공식 사전(11945자)을 읽는다. 모델 폴더(`PDF2MD_MODEL_DIR`)가 있을 때만 확인한다.
     #[test]
-    fn real_inference_yml_has_all_characters() {
-        let Some(dir) = std::env::var_os("PDF2MD_MODEL_DIR") else {
-            return;
-        };
-        let yml = std::fs::read_to_string(Path::new(&dir).join("inference.yml")).unwrap();
+    fn regions_split_by_area_and_sort_top_down() {
+        // 100x100 페이지: 0.5% = 50pt². 0.4%(40pt²)는 작은 이미지, 10%와 타일 합친 영역은 저장.
+        let page = (0.0, 0.0, 100.0, 100.0);
+        let small = ((0.0, 0.0, 10.0, 4.0), vec![0]);
+        let low = ((0.0, 10.0, 50.0, 30.0), vec![1]); // 10%, 아래쪽
+        let high = ((0.0, 60.0, 40.0, 90.0), vec![2, 3, 4, 5]); // 타일 4개, 위쪽
+        let (big, n_small) = split_regions(vec![small, low.clone(), high.clone()], page);
+        assert_eq!(n_small, 1);
+        assert_eq!(big, vec![high, low]);
+    }
+
+    #[test]
+    fn links_wrap_paths_with_spaces() {
         assert_eq!(
-            dict_from_inference_yml(&yml).unwrap().lines().count(),
-            11945
+            image_link(2, "doc_images", "p2_1.png"),
+            "![image p.2](doc_images/p2_1.png)"
+        );
+        assert_eq!(
+            image_link(3, "my report (1)_images", "p3_1.jpg"),
+            "![image p.3](<my report (1)_images/p3_1.jpg>)"
         );
     }
 
     #[test]
-    fn touching_tiles_merge_and_count_images() {
-        let tiles: Vec<(Px, usize)> = (0..4)
-            .map(|i| ((i as f32 * 10.0, 0.0, (i + 1) as f32 * 10.0, 10.0), 1))
-            .collect();
-        let far = ((500.0, 500.0, 505.0, 505.0), 1);
-        let merged = merge_regions(tiles.into_iter().chain([far]).collect());
-        assert_eq!(merged.len(), 2);
-        assert!(merged.contains(&((0.0, 0.0, 40.0, 10.0), 4)));
-        assert!(merged.contains(&far));
+    fn ink_means_a_non_white_pixel() {
+        assert!(!has_ink(&[255, 255, 255, 255, 250, 252, 255, 255]));
+        assert!(has_ink(&[255, 255, 255, 255, 30, 30, 30, 255]));
+        assert!(!has_ink(&[0, 0, 0, 0])); // 완전 투명
+    }
+
+    #[test]
+    fn image_dir_sits_next_to_the_pdf() {
+        assert_eq!(
+            image_dir(Path::new("/docs/my report.pdf")),
+            Path::new("/docs/my report_images")
+        );
     }
 }

@@ -8,3 +8,6 @@ openspec
 AGENTS.md
 
 *.pdf
+
+target-prof
+profile.json

@@ -1,11 +1,20 @@
 # Pdf2md
 
-PDF를 LLM이 적은 토큰으로 읽을 수 있는 Markdown으로 바꾸는 단일 실행 파일 CLI다. 디지털 PDF는 text layer를 추출하고, 스캔 페이지는 한국어 OCR로 읽는다. 변환은 전부 로컬에서 이루어지며, 실행 중에는 네트워크에 접근하지 않는다.
+PDF를 LLM이 적은 토큰으로 읽을 수 있는 Markdown으로 바꾸는 단일 실행 파일 CLI다. 디지털 글자는 text layer에서 평문으로 꺼내고, 그림과 스캔 페이지는 이미지 파일로 저장해서 Markdown에 링크로 남긴다. 변환은 전부 로컬에서 이루어지며, 실행 중에는 네트워크에 접근하지 않는다. 모델 파일이나 별도 런타임이 필요 없다.
 
 - 엔진: [pdf_oxide](https://github.com/yfedoseev/pdf_oxide) (`MIT OR Apache-2.0`)
-- OCR runtime: 순수 Rust `tract` (ONNX Runtime 같은 공유 라이브러리가 필요 없음)
-- OCR 모델: PaddleOCR PP-OCRv4 detection과 PP-OCRv5 한국어 recognition (Apache-2.0, `THIRD_PARTY_LICENSES` 참고)
 - 지원 OS: Linux x86_64(glibc 2.35 이상), Windows x86_64
+
+## 왜 PDF를 바로 읽히지 않나
+
+Claude에 PDF를 그대로 넣으면 페이지마다 두 가지를 함께 받는다([PDF support 문서](https://platform.claude.com/docs/en/build-with-claude/pdf-support), 2026-11 기준).
+
+- 페이지에서 추출한 텍스트: 보통 페이지당 1,500~3,000토큰
+- 페이지 전체를 그린 이미지: 페이지당 최대 1,568토큰
+
+그림이 없는 글자뿐인 페이지도 이미지로 바뀌어 들어가므로, 텍스트 PDF도 페이지마다 이미지 토큰을 낸다.
+
+pdf2md가 만든 Markdown에는 글자와 이미지 링크(`![image p.N](...)`)만 있다. 링크는 몇 토큰뿐이다. 에이전트는 그 그림이나 스캔 페이지의 내용이 필요할 때만 링크된 파일을 열고, 그때 그 이미지 하나의 토큰만 낸다. Markdown 안에 이미지를 base64로 넣지 않는 것도 같은 이유다. 그렇게 넣으면 이미지가 아니라 아주 긴 텍스트로 읽혀서 토큰이 훨씬 많이 들고, 모델은 그림을 보지도 못한다.
 
 ## 설치 (Claude Code plugin)
 
@@ -18,106 +27,76 @@ Claude Code에서 다음을 실행한다.
 
 Claude Code 2.1.275 이상이면 한 줄로도 된다: `/plugin install pdf2md --marketplace dktmzdf/Pdf2md`
 
-설치한 뒤 `/pdf2md`로 skill을 호출하면(예: `/pdf2md report.pdf 요약해줘`), 처음 한 번은 skill이 설치 스크립트를 실행한다. 스크립트는 OS에 맞는 바이너리를 GitHub Release에서, OCR 모델을 HuggingFace에서 받아 검증한 뒤 `${CLAUDE_PLUGIN_DATA}/bin/`(`~/.claude/plugins/data/<plugin>/bin/`)에 설치한다. 이후 변환은 네트워크 없이 이루어진다. plugin을 업데이트하면 다음 호출 때 새 버전 바이너리로 바뀐다. plugin을 삭제하면 이 폴더도 지워진다.
+설치한 뒤 `/pdf2md`로 skill을 호출하면(예: `/pdf2md report.pdf 요약해줘`), 처음 한 번은 skill이 설치 스크립트를 실행한다. 스크립트는 OS에 맞는 바이너리를 GitHub Release에서 받아 검증한 뒤 `${CLAUDE_PLUGIN_DATA}/bin/`(`~/.claude/plugins/data/<plugin>/bin/`)에 설치한다. 이후 변환은 네트워크 없이 이루어진다. plugin을 업데이트하면 다음 호출 때 새 버전 바이너리로 바뀐다. plugin을 삭제하면 이 폴더도 지워진다.
 
 skill은 명시적으로 호출할 때만 동작한다. PDF를 언급하는 것만으로는 실행되지 않는다.
 
 ## 사용법
 
 ```sh
-pdf2md <input.pdf> [--pages N|A-B] [--models DIR]
+pdf2md <input.pdf> [--pages N|A-B]
 ```
 
-- 출력: 입력 PDF와 같은 디렉터리에 확장자만 `.md`로 바꾼 파일을 만든다. 같은 이름의 파일이 있으면 확인 없이 덮어쓴다.
+- 출력: 입력 PDF와 같은 디렉터리에 확장자만 `.md`로 바꾼 파일을 만든다. 같은 이름의 파일이 있으면 확인 없이 덮어쓴다. 저장할 이미지가 있으면 같은 디렉터리에 `<PDF 이름>_images/` 폴더도 만든다.
 - `--pages`: 변환할 페이지 범위다. 1부터 센다. 예: `--pages 3-5`, `--pages 4`. 생략하면 전체 페이지를 변환한다.
-- `--models`: OCR 모델 디렉터리다. 아래 [OCR 모델](#ocr-모델) 참고.
 
 ```sh
-pdf2md report.pdf               # report.md 생성
+pdf2md report.pdf               # report.md (+ report_images/) 생성
 pdf2md report.pdf --pages 3-5   # 3~5페이지만 변환
 ```
 
 ### 출력 형식
 
+```
+report.pdf
+report.md            ← <!-- p.12 --> ... ![image p.12](report_images/p12_1.jpg)
+report_images/
+  p12_1.jpg
+  p12_2.png
+  p30_page.png
+```
+
 - 각 페이지 앞에 `<!-- p.N -->` 마커를 넣는다.
 - 디지털 글자(text layer)는 서식 없는 평문으로 낸다. 제목(`#`), 굵게(`**`) 같은 서식 표시는 넣지 않는다. 같은 문단의 줄은 한 줄로 이어질 수 있다.
-- 이미지는 추출하지 않는다. 페이지에 그려진 이미지마다 `[image p.N]` 한 줄을 남긴다. 스캔 페이지에서 OCR로 읽은 스캔 이미지는 그림이 아니므로 남기지 않는다.
-- 스캔 페이지와, 텍스트와 이미지가 섞인 페이지는 다음과 같이 읽는다.
-  - 머리글, 페이지 번호 같은 디지털 글자는 text layer에서 그대로 가져온다.
-  - 페이지를 보이는 그대로 렌더링한 뒤 이미지 영역만 잘라 OCR한다. 그래서 여러 조각으로 나뉜 스캔도 한 번에 읽고, PDF에 적힌 페이지 회전(`/Rotate`)과 표시 영역(CropBox)도 반영된다.
-  - 맞닿거나 겹친 이미지는 하나로 합친다. 합친 영역이 페이지 면적의 0.5% 미만이면(로고, 아이콘) OCR하지 않는다. 그래서 작은 타일 여러 개로 나뉜 스캔도 읽는다.
-  - text layer가 없고 OCR할 이미지도 없는 페이지(글자를 도형으로 그린 PDF 등)는 페이지 전체를 OCR한다.
-  - 회전 정보 없이 이미지 자체가 옆으로 누운 스캔은 바로 세우지 않는다.
-- 표:
-  - text layer에서 인식한 표는 행마다 한 줄로, 칸은 공백으로 구분해 출력한다(`Apple  3  1.20`). `|` 표나 HTML 표로 내지 않는다.
-  - 스캔 페이지의 표는 구조를 복원하지 않고, 셀 텍스트를 읽기 순서대로 일반 텍스트로 출력한다.
+- 이미지:
+  - 페이지 면적의 0.5% 이상인 이미지는 `<PDF 이름>_images/p<페이지>_<순번>`으로 저장하고, 그 자리에 `![image p.N](<PDF 이름>_images/파일)` 링크를 넣는다. 순번은 페이지 안에서 위에서 아래 순서다. 경로는 `.md` 기준 상대 경로이고, 공백이나 괄호가 있으면 `<...>`로 감싼다.
+  - 스캔 페이지도 같다. 스캔 이미지가 저장되고, 그 페이지에는 링크만 남는다(이미지 밖의 머리글, 쪽 번호 같은 디지털 글자는 평문으로 나온다). 글자를 OCR로 읽지 않는다.
+  - 맞닿거나 겹친 이미지는 하나로 합친다. 띠나 작은 타일로 나뉜 스캔도 이미지 한 장으로 저장된다(페이지를 렌더링해서 그 영역을 잘라낸다).
+  - JPEG로 들어 있는 RGB/회색조 이미지는 원본 바이트를 그대로 `.jpg`로 쓴다. 나머지는 `.png`로 쓴다.
+  - 0.5% 미만의 작은 이미지(로고, 아이콘)는 저장하지 않고 `[image p.N]` 한 줄만 남긴다.
+  - text layer도 이미지도 없이 도형만 그려진 페이지(글자를 도형으로 그린 PDF 등)는 페이지 전체를 렌더링해서 `p<페이지>_page.png`로 저장한다. 아무것도 없는 빈 페이지는 저장하지 않는다.
+  - 이미지 폴더에 같은 이름의 파일이 있으면 덮어쓴다. 다른 파일은 지우지 않는다.
+- 표: text layer에서 인식한 표는 행마다 한 줄로, 칸은 공백으로 구분해 출력한다(`Apple  3  1.20`). `|` 표나 HTML 표로 내지 않는다.
 - 머리글, 바닥글, 페이지 번호는 지우지 않는다.
 
-### OCR 페이지 보고
-
-변환이 끝나면 OCR로 읽은 페이지 목록을 표준 출력에 낸다. OCR 평균 신뢰도가 0.90 미만인 페이지에는 `(low)`가 붙는다. 페이지 렌더링에 실패해서 가장 큰 이미지 하나만 읽은 페이지에는 `(partial: only part of the page could be read)`가 붙는다. 다만 신뢰도는 실제 인식 오류를 잘 반영하지 못하므로, OCR 페이지는 모두 오류가 있을 수 있다고 보는 게 안전하다. 진행 상황(`OCR p.N`)은 표준 에러로 나간다.
+### 표준 출력
 
 ```text
 wrote /docs/lecture.md
-OCR pages: 2 (text was recognized from images and may contain errors)
-- p.12 confidence 0.99
-- p.13 confidence 0.99
+saved 12 images to /docs/lecture_images
 ```
 
-OCR한 페이지가 없으면 다음 한 줄만 낸다.
-
-```text
-OCR pages: none
-```
+두 번째 줄은 저장한 이미지가 있을 때만 나온다.
 
 ### 종료 코드
 
 | 코드 | 의미 |
 |---|---|
 | 0 | 성공 |
-| 2 | 잘못된 인자 또는 페이지 범위 (예: 문서 페이지 수 초과) |
+| 2 | 잘못된 인자 또는 페이지 범위 (예: 문서 페이지 수 초과, 알 수 없는 옵션) |
 | 3 | 입력 PDF를 열 수 없음 (손상, 열람 암호) |
-| 4 | OCR이 필요한데 모델 파일이 없음 |
-| 5 | OCR 실행 실패 |
-| 6 | 출력 `.md` 파일을 쓸 수 없음 (권한, 같은 이름의 디렉터리 등) |
+| 6 | 출력 `.md`나 이미지 파일을 쓸 수 없음 (권한, 같은 이름의 디렉터리나 파일 등) |
 
-실패하면 `.md` 파일을 만들지 않는다.
-
-## OCR 모델
-
-스캔 페이지가 있을 때만 필요하다. 모델 디렉터리는 다음 순서로 찾는다.
-
-1. `--models DIR`
-2. 환경 변수 `PDF2MD_MODEL_DIR`
-3. 실행 파일 옆의 `models/`
-
-디렉터리에는 다음 세 파일이 있어야 한다. 문자 사전은 `inference.yml` 안의 `character_dict` 목록(11945자)을 바이너리가 직접 읽는다.
-
-| 파일 | 내용 | 출처 (커밋 고정) | SHA256 |
-|---|---|---|---|
-| `det.onnx` | PP-OCRv4 text detection | `deepghs/paddleocr` @ `e7bd63d9c674c96bd4fdab435af0efb383919c18`, `det/ch_PP-OCRv4_det/model.onnx` | `30a86f5731181461d08021402766601e4302a9b9b9666be8aff402696339cdff` |
-| `rec.onnx` | PP-OCRv5 Korean recognition | `PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx` @ `5c6f574b8e2230adf4287b33e736d71b9fabd28e`, `inference.onnx` | `92f0b7785e64fc9090106a241cf4c1eb97472824558272751b88a2a4476d3a08` |
-| `inference.yml` | 위 rec 모델의 설정과 문자 사전 | 같은 저장소와 커밋, `inference.yml` | `f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998` |
-
-plugin으로 설치하면 첫 실행 때 자동으로 받는다. 수동으로 배치하는 방법은 다음과 같다. 모델을 받을 때만 네트워크가 필요하다.
-
-```sh
-mkdir -p models && cd models
-H=https://huggingface.co
-curl -fL -o det.onnx $H/deepghs/paddleocr/resolve/e7bd63d9c674c96bd4fdab435af0efb383919c18/det/ch_PP-OCRv4_det/model.onnx
-curl -fL -o rec.onnx $H/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/5c6f574b8e2230adf4287b33e736d71b9fabd28e/inference.onnx
-curl -fL -o inference.yml $H/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/5c6f574b8e2230adf4287b33e736d71b9fabd28e/inference.yml
-sha256sum det.onnx rec.onnx inference.yml   # 위 표의 SHA256과 같은지 확인
-```
+4와 5는 0.2.0까지 OCR 오류에 쓰던 번호라 비워 둔다. 변환에 실패하면(2, 3) 아무 파일도 만들지 않는다. 이미지는 `.md`보다 먼저 쓰므로, 이미지 쓰기에 실패하면 `.md`는 생기지 않는다(그 전에 쓴 이미지 파일은 남을 수 있다).
 
 ## 개발
 
 ```sh
 cargo build --release
-PDF2MD_MODEL_DIR=/path/to/models cargo test --release
+cargo test --release
 ```
 
-- OCR이 필요한 테스트와 설치 스크립트 테스트(`tests/install.rs`)는 `PDF2MD_MODEL_DIR`이 없으면 실패한다. 설치 스크립트 테스트는 Release와 HuggingFace를 로컬 HTTP 서버로 흉내 낸다.
+- 설치 스크립트 테스트(`tests/install.rs`)는 GitHub Release를 로컬 HTTP 서버로 흉내 낸다.
 - 네트워크 차단 테스트는 Linux의 `unshare -rn`을 쓴다.
 
 ### 릴리스
@@ -138,11 +117,15 @@ PDF2MD_MODEL_DIR=/path/to/models cargo test --release
 
 ## 알려진 한계
 
-- 스캔 페이지는 페이지당 수 초가 걸리고, 메모리를 최대 약 1.4GB까지 쓴다.
+- 스캔 문서는 `.md`만으로는 내용을 검색하거나 요약할 수 없다. 에이전트가 페이지 이미지를 열어야 하고, 이미지마다 최대 약 1,600토큰이 든다.
+- API가 큰 이미지를 줄여서 모델에 넣으므로, 스캔 속 작은 글자는 읽지 못할 수 있다(확인하지 않음).
+- 원본 이미지를 그대로 저장하므로, PDF 안에서 돌리거나 뒤집어 그린 이미지는 저장된 파일에서 다른 방향일 수 있다.
+- 이전 실행에서 만든 이미지 파일은 지우지 않는다. 같은 PDF를 고쳐서 다시 변환하면 쓰지 않는 이미지가 남을 수 있다.
+- PDF 파일 이름이 UTF-8이 아니면 링크 경로가 실제 폴더 이름과 다를 수 있다.
 - 디지털 표의 글자가 칸이 붙은 한 줄(`Apple31.20Pear50.80`)로 한 번 더 나오는 경우가 있다.
 - 단어 사이 공백을 글자 코드 없는 글리프로 넣은 PDF(Firefox 인쇄 PDF 등)는 단어가 붙어서 나온다.
-- 페이지 트리의 `/Kids`가 간접 참조인 PDF(일부 calibre 전자책)는 페이지 번호가 어긋나고 렌더링에 실패한다. 이런 PDF는 `<!-- p.N -->`가 다른 페이지 내용을 담을 수 있고, 이미지 영역 OCR이 `partial`이 된다. pdf_oxide 0.3.78의 문제다.
+- 페이지 트리의 `/Kids`가 간접 참조인 PDF(일부 calibre 전자책)는 페이지 번호가 어긋나고 렌더링에 실패한다. 이런 PDF는 `<!-- p.N -->`가 다른 페이지 내용을 담을 수 있고, 렌더링이 필요한 이미지(타일, 도형만 있는 페이지)는 `[image p.N]`으로 남는다. pdf_oxide 0.3.78의 문제다.
 
 ## 라이선스
 
-pdf2md는 [MIT](LICENSE-MIT) 또는 [Apache-2.0](LICENSE-APACHE) 중 원하는 쪽을 골라 쓸 수 있다(이중 라이선스). OCR 모델은 별도 저작물이며 Apache-2.0이다. 출처와 라이선스 전문은 `THIRD_PARTY_LICENSES`에 있다.
+pdf2md는 [MIT](LICENSE-MIT) 또는 [Apache-2.0](LICENSE-APACHE) 중 원하는 쪽을 골라 쓸 수 있다(이중 라이선스).
