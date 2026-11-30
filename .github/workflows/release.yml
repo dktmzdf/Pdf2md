@@ -130,11 +130,13 @@ jobs:
         run: |
           got=$("$RUNNER_TEMP/data/bin/${{ matrix.exe }}" --version)
           [ "$got" = "pdf2md ${GITHUB_REF_NAME#v}" ] || { echo "got '$got'"; exit 1; }
-      - name: 스캔(도형 글자) fixture 변환
+      # 0.3.0부터 OCR이 없다. 도형 글자 페이지는 페이지 이미지로 저장되고 링크가 남아야 한다.
+      - name: 도형 글자 fixture 변환(페이지 이미지 링크)
         run: |
           cp tests/fixtures/vector_text.pdf "$RUNNER_TEMP/v.pdf"
           "$RUNNER_TEMP/data/bin/${{ matrix.exe }}" "$RUNNER_TEMP/v.pdf"
-          grep -q VECTOR "$RUNNER_TEMP/v.md"
+          grep -qF '![image p.1](v_images/p1_page.png)' "$RUNNER_TEMP/v.md"
+          test -s "$RUNNER_TEMP/v_images/p1_page.png"
       - name: Windows에서 다운로드 표시(Zone.Identifier)가 없는지 확인
         if: runner.os == 'Windows'
         shell: pwsh
