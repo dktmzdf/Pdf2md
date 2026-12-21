@@ -259,7 +259,13 @@ fn text_only_pdf_makes_no_image_folder() {
     let pdf = write_pdf(&d, &[FixturePage::Text("just text")]);
     let (out, _) = run_ok(&[s(&pdf)]);
     assert!(image_files(&d).is_none());
-    assert_eq!(out, format!("wrote {}\n", d.join("doc.md").display()));
+    assert_eq!(
+        out,
+        format!(
+            "wrote {}\nsummary: pages 1, scan pages 0 (0%), recommend pdf (3 pages or fewer)\n",
+            d.join("doc.md").display()
+        )
+    );
 }
 
 #[test]
@@ -449,7 +455,12 @@ fn page_range_selects_and_validates() {
     let pdf = write_pdf(&d, &pages);
     let md = || std::fs::read_to_string(d.join("doc.md")).unwrap();
 
-    run_ok(&[s(&pdf), "--pages", "3-5"]);
+    let (out, _) = run_ok(&[s(&pdf), "--pages", "3-5"]);
+    // 권고는 문서 전체가 아니라 변환한 범위로 정한다(auto-invoke-skill design D1).
+    assert!(
+        out.contains("summary: pages 3, ") && out.contains("recommend pdf"),
+        "{out}"
+    );
     let m = md();
     assert_eq!(m.matches("<!-- p.").count(), 3, "{m}");
     assert!(
@@ -464,6 +475,148 @@ fn page_range_selects_and_validates() {
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("exceeds page count"));
     assert!(!d.join("doc.md").exists());
+}
+
+fn summary_of(out: &str) -> &str {
+    let last = out.lines().last().unwrap_or("");
+    assert!(
+        last.starts_with("summary: "),
+        "summary is the last line: {out}"
+    );
+    last
+}
+
+#[test]
+fn summary_recommends_pdf_for_scans_and_md_for_text() {
+    let d = workdir("sumscan");
+    let pdf = write_pdf(
+        &d,
+        &(0..10)
+            .map(|_| FixturePage::Scan(KO_SCAN))
+            .collect::<Vec<_>>(),
+    );
+    let (out, _) = run_ok(&[s(&pdf)]);
+    assert_eq!(
+        summary_of(&out),
+        "summary: pages 10, scan pages 10 (100%), recommend pdf (mostly scanned)"
+    );
+
+    let d = workdir("sumtext");
+    let pdf = write_pdf(
+        &d,
+        &(0..10)
+            .map(|_| FixturePage::Text("text body"))
+            .collect::<Vec<_>>(),
+    );
+    let (out, _) = run_ok(&[s(&pdf)]);
+    assert_eq!(
+        summary_of(&out),
+        "summary: pages 10, scan pages 0 (0%), recommend md (mostly text)"
+    );
+
+    // 표지 한 장만 이미지인 문서는 스캔 문서가 아니다.
+    let d = workdir("sumcover");
+    let mut pages = vec![FixturePage::Scan(KO_SCAN)];
+    pages.extend((0..9).map(|_| FixturePage::Text("text body")));
+    let pdf = write_pdf(&d, &pages);
+    let (out, _) = run_ok(&[s(&pdf)]);
+    assert_eq!(
+        summary_of(&out),
+        "summary: pages 10, scan pages 1 (10%), recommend md (mostly text)"
+    );
+}
+
+#[test]
+fn short_pdf_is_still_written_next_to_it_without_cache() {
+    let d = workdir("sumshort");
+    let pdf = write_pdf(&d, &[FixturePage::Text("one"), FixturePage::Text("two")]);
+    let (out, _) = run_ok(&[s(&pdf)]);
+    assert!(d.join("doc.md").is_file());
+    assert!(
+        summary_of(&out).contains("recommend pdf (3 pages or fewer)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn cache_writes_into_a_per_pdf_folder_only() {
+    let d = workdir("cache");
+    let cache = d.join("cache");
+    let docs = d.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let pages: Vec<_> = (0..5).map(|_| FixturePage::TextAndFigure("fig")).collect();
+    let pdf = write_pdf(&docs, &pages);
+    let (out, _) = run_ok(&[s(&pdf), "--cache", s(&cache)]);
+    let sub = pdf2md::cache_dir(&cache, &pdf);
+    assert!(
+        out.contains(&format!("wrote {}", sub.join("doc.md").display())),
+        "{out}"
+    );
+    assert!(sub.join("doc_images/p1_1.png").is_file());
+    let in_docs: Vec<_> = std::fs::read_dir(&docs)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(in_docs, ["doc.pdf"], "nothing new next to the PDF");
+    assert!(summary_of(&out).contains("recommend md"), "{out}");
+
+    // 다시 변환하면 하위 폴더를 비우고 새로 쓴다.
+    std::fs::write(sub.join("stale.txt"), b"old").unwrap();
+    run_ok(&[s(&pdf), "--cache", s(&cache)]);
+    assert!(!sub.join("stale.txt").exists());
+    assert!(sub.join("doc.md").is_file());
+}
+
+#[test]
+fn cache_keeps_same_named_pdfs_apart() {
+    let d = workdir("cachenames");
+    let cache = d.join("cache");
+    let pages: Vec<_> = (0..4).map(|_| FixturePage::Text("text body")).collect();
+    let (a, b) = (d.join("a"), d.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (pa, pb) = (write_pdf(&a, &pages), write_pdf(&b, &pages));
+    run_ok(&[s(&pa), "--cache", s(&cache)]);
+    run_ok(&[s(&pb), "--cache", s(&cache)]);
+    let (sa, sb) = (
+        pdf2md::cache_dir(&cache, &pa),
+        pdf2md::cache_dir(&cache, &pb),
+    );
+    assert_ne!(sa, sb);
+    assert!(sa.join("doc.md").is_file() && sb.join("doc.md").is_file());
+}
+
+#[test]
+fn cache_writes_nothing_when_pdf_is_recommended() {
+    let d = workdir("cachepdf");
+    let cache = d.join("cache");
+    let pdf = write_pdf(&d, &[FixturePage::Text("one"), FixturePage::Text("two")]);
+    let sub = pdf2md::cache_dir(&cache, &pdf);
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("doc.md"), b"from an earlier run").unwrap();
+    let (out, _) = run_ok(&[s(&pdf), "--cache", s(&cache)]);
+    assert_eq!(out.lines().count(), 1, "only the summary line: {out}");
+    assert!(summary_of(&out).contains("recommend pdf"), "{out}");
+    assert!(!sub.exists(), "the earlier cache is removed");
+    assert!(!d.join("doc.md").exists());
+}
+
+#[test]
+fn cache_folder_blocked_by_a_file_exits_6() {
+    let d = workdir("cachefail");
+    let cache = d.join("cache");
+    let pages: Vec<_> = (0..4).map(|_| FixturePage::Text("text body")).collect();
+    let pdf = write_pdf(&d, &pages);
+    let sub = pdf2md::cache_dir(&cache, &pdf);
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(&sub, b"a file in the way").unwrap();
+    let o = run(&[s(&pdf), "--cache", s(&cache)]);
+    assert_eq!(
+        o.status.code(),
+        Some(6),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
 }
 
 #[test]
