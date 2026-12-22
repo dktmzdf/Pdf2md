@@ -28,6 +28,57 @@ pub struct Conversion {
     pub markdown: String,
     /// `image_dir`에 쓸 `(파일 이름, 바이트)`. 비어 있으면 폴더를 만들지 않는다.
     pub images: Vec<(String, Vec<u8>)>,
+    /// 변환한 페이지 수(범위를 줬으면 그 범위의 페이지 수).
+    pub pages: usize,
+    /// 평문이 없고 저장한 이미지가 있는 페이지 수(스캔, 표지, 도형 글자 페이지).
+    pub scan_pages: usize,
+}
+
+/// 읽기 권고: `(원본 PDF를 직접 읽는 게 나은가, 이유)`(auto-invoke-skill design D1).
+/// 짧은 문서는 skill 부대비용이 절감과 비슷하고, 스캔 위주 문서는 결국 이미지를 다 열어야 해서 절감이 없다.
+pub fn recommend(pages: usize, scan_pages: usize) -> (bool, &'static str) {
+    if pages <= 3 {
+        (true, "3 pages or fewer")
+    } else if scan_pages * 100 >= pages * 60 {
+        (true, "mostly scanned")
+    } else {
+        (false, "mostly text")
+    }
+}
+
+/// 표준 출력 마지막 줄(design D2). 비율은 소수점을 버린 정수 %다.
+pub fn summary_line(pages: usize, scan_pages: usize) -> String {
+    let (pdf, why) = recommend(pages, scan_pages);
+    format!(
+        "summary: pages {pages}, scan pages {scan_pages} ({}%), recommend {} ({why})",
+        scan_pages * 100 / pages.max(1),
+        if pdf { "pdf" } else { "md" }
+    )
+}
+
+/// 캐시 하위 폴더: `<캐시 폴더>/<입력 절대경로 FNV-1a 해시 12자리>-<PDF 이름>`(design D3).
+/// 표준 `DefaultHasher`는 Rust 버전마다 결과가 바뀔 수 있어서 직접 계산한다.
+pub fn cache_dir(cache_root: &Path, pdf: &Path) -> PathBuf {
+    let abs = std::fs::canonicalize(pdf).unwrap_or_else(|_| pdf.to_path_buf());
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in os_bytes(abs.as_os_str()) {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    let mut name = std::ffi::OsString::from(format!("{:016x}-", h)[4..].to_string());
+    name.push(pdf.file_stem().unwrap_or_default());
+    cache_root.join(name)
+}
+
+#[cfg(unix)]
+fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    s.as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().flat_map(u16::to_le_bytes).collect()
 }
 
 #[derive(Debug)]
@@ -98,6 +149,7 @@ pub fn convert(pdf: &Path, range: Option<(usize, usize)>) -> Result<Conversion, 
     let opts = ConversionOptions::default();
     let mut markdown = String::new();
     let mut images = Vec::new();
+    let mut scan_pages = 0;
     for p in first - 1..last {
         let n = p + 1;
         markdown.push_str(&format!("<!-- p.{n} -->\n\n"));
@@ -118,6 +170,9 @@ pub fn convert(pdf: &Path, range: Option<(usize, usize)>) -> Result<Conversion, 
             // text layer도 이미지도 없는 페이지: 도형으로 그린 글자일 수 있으니 페이지를 그려 본다(design D4).
             saved.extend(render_whole_page(&doc, p).map(|b| (format!("p{n}_page.png"), b)));
         }
+        if body.trim().is_empty() && !saved.is_empty() {
+            scan_pages += 1;
+        }
         for (name, bytes) in saved {
             markdown.push_str(&image_link(n, &dir_name, &name));
             markdown.push_str("\n\n");
@@ -127,7 +182,12 @@ pub fn convert(pdf: &Path, range: Option<(usize, usize)>) -> Result<Conversion, 
             markdown.push_str(&format!("[image p.{n}]\n\n"));
         }
     }
-    Ok(Conversion { markdown, images })
+    Ok(Conversion {
+        markdown,
+        images,
+        pages: last + 1 - first,
+        scan_pages,
+    })
 }
 
 /// 한 페이지의 이미지를 영역으로 나눈 결과(design D2).
@@ -468,5 +528,35 @@ mod tests {
             image_dir(Path::new("/docs/my report.pdf")),
             Path::new("/docs/my report_images")
         );
+    }
+
+    #[test]
+    fn recommendation_rules() {
+        assert_eq!(recommend(3, 0), (true, "3 pages or fewer"));
+        assert_eq!(recommend(4, 0), (false, "mostly text"));
+        assert_eq!(recommend(10, 6), (true, "mostly scanned"));
+        assert_eq!(recommend(10, 5), (false, "mostly text"));
+        assert_eq!(recommend(262, 262), (true, "mostly scanned"));
+        assert_eq!(
+            summary_line(262, 262),
+            "summary: pages 262, scan pages 262 (100%), recommend pdf (mostly scanned)"
+        );
+        assert_eq!(
+            summary_line(80, 8),
+            "summary: pages 80, scan pages 8 (10%), recommend md (mostly text)"
+        );
+    }
+
+    #[test]
+    fn cache_dir_is_stable_and_unique_per_path() {
+        let root = Path::new("/cache");
+        let a = cache_dir(root, Path::new("/nonexistent/a/report.pdf"));
+        let b = cache_dir(root, Path::new("/nonexistent/b/report.pdf"));
+        assert_eq!(a, cache_dir(root, Path::new("/nonexistent/a/report.pdf")));
+        assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_str().unwrap();
+        assert!(a.starts_with(root));
+        assert_eq!(name.len(), 12 + "-report".len(), "{name}");
+        assert!(name.ends_with("-report") && name[..12].bytes().all(|c| c.is_ascii_hexdigit()));
     }
 }
